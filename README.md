@@ -1,5 +1,5 @@
 # Agent Hub
-*Skills Used:* **Docker, DevOps/Cloud Deployment, Java Spring Boot, API, Docker, PostgreSQL, Linux, Shell Scripts, Cron, API Integration, Technical Ticketing**
+*Skills Used:* **Docker, DevOps/Cloud Deployment, Java Spring Boot, API, Docker, PostgreSQL, Configuration Management (Linux), Shell Scripts, Cron, API Integration, Technical Ticketing**
 
 <u>Pain Points:</u> 
 * Home service contractors want automated customer interactions as they do not much time to respond to homeowner chats.
@@ -36,7 +36,7 @@ Agent Hub will be implemented using the self-hosted multi-tenant chat platform C
     * Information held in tables includes contractor contact info, contractor ID, datetime of onboarding or conversation, homeowner contact info, channel of origin, etc.  
 
 * **System Migration Instructions**  
-    *Skills Used:* **Linux, Docker, DevOps/Cloud Deployment**  
+    *Skills Used:* **Configuration Management (Linux), Docker, DevOps/Cloud Deployment**  
     * Created detailed instructions for migrating Agent Hub from Development Node to Staging or Production Node.
     * Instructions include installing and running shell scripts, setting environment variables, creating a cron job, and more.  
 
