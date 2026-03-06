@@ -11,7 +11,7 @@ A next generation customer interaction platform called **Agent Hub**. Contractor
 
 Agent Hub will be implemented using the self-hosted multi-tenant chat platform Chatwoot.
 
-<u>Folder Directory:</u>
+### <u>Folder Directory:</u>
 
 * **Docker Container Modifications**  
     *Skills Used:* **Docker, DevOps/Cloud Deployment**  
