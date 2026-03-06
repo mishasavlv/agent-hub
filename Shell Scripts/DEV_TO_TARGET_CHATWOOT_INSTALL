@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$HOME"
+
+# ============================================================
+# CONFIG
+# ============================================================
+
+# --- Dev server SSH (optional step to generate latest db_exports dumps) ---
+DEV_HOST="45.55.35.252"
+DEV_USER="root"
+DEV_DUMP_COMMAND="PG_DUMP_CHATWOOT"
+
+# Set this BEFORE running if you want the script to auto-run dumps on dev:
+# export DEV_SSH_PASS='...'
+DEV_SSH_PASS="g=!4WpL=**9r!cr"
+
+# --- Git repo ---
+REPO_SSH_URL="git@bitbucket.org:servicewhale-team/sw-livechat.git"
+APP_BRANCH="main"
+EXPORTS_BRANCH="db_exports"
+
+# --- Install location on PROD ---
+REPO_DIR="$HOME/agent-hub-repo"
+EXPORTS_EXTRACT_DIR="$HOME/db_exports_extract"
+
+# Optional: env override file (KEY=VALUE lines)
+# export TARGET_ENV_OVERRIDES_FILE=/root/agent-hub-repo/target_env_overrides
+TARGET_ENV_OVERRIDES_FILE="${TARGET_ENV_OVERRIDES_FILE:-$HOME/agent-hub-repo/target_env_overrides}"
+
+# --- Docker compose settings ---
+COMPOSE_PROJECT="root"
+POSTGRES_SERVICE="postgres"
+
+# --- DB restore targets ---
+CHATWOOT_DB="chatwoot_production"
+INSTALL_TABLE="installation_configs"
+MIDDLEWARE_DB="sw_agenthub_middleware"
+
+# --- Minimum versions required ---
+MIN_DOCKER_VERSION="20.10.10"
+MIN_COMPOSE_VERSION="2.14.1"
+
+# ============================================================
+# Helpers
+# ============================================================
+
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "ERROR: Missing required command: $1" >&2
+    exit 1
+  }
+}
+
+die() { log "ERROR: $*"; exit 1; }
+
+ensure_sudo() {
+  if [ "$(id -u)" -eq 0 ]; then
+    SUDO=""
+  else
+    SUDO="sudo"
+  fi
+}
+
+# Expand $VARNAME or ${VARNAME} using current process environment.
+# - Supports escaping: use \$ to keep a literal '$'
+# - Rejects command substitutions: $(...) or backticks
+expand_env_vars() {
+  local s="$1"
+
+  # Reject command substitution for safety
+  if [[ "$s" == *'$('* || "$s" == *'`'* ]]; then
+    die "Overrides value contains command substitution (not allowed): $s"
+  fi
+
+  # Preserve escaped dollars '\$' by swapping to a placeholder first
+  local placeholder=$'\001'
+  s="${s//\\$/${placeholder}}"
+
+  local re='\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?'
+  # Loop until no more $VAR / ${VAR} patterns remain
+  while [[ "$s" =~ $re ]]; do
+    local token="${BASH_REMATCH[0]}"   # e.g. $HOME or ${HOME}
+    local name="${BASH_REMATCH[1]}"    # e.g. HOME
+    local value="${!name-}"            # empty if undefined
+    s="${s//$token/$value}"
+  done
+
+  # Restore escaped dollars
+  s="${s//${placeholder}/$}"
+  printf '%s' "$s"
+}
+
+install_or_upgrade_docker() {
+  log "Installing/upgrading Docker + Docker Compose plugin..."
+  $SUDO apt-get update -y
+  $SUDO apt-get install -y ca-certificates curl gnupg lsb-release
+
+  curl -fsSL https://get.docker.com | $SUDO sh
+  $SUDO apt-get install -y docker-compose-plugin
+
+  $SUDO systemctl enable --now docker || true
+}
+
+version_ge_sortv() {
+  # returns 0 if $1 >= $2, else 1 (uses sort -V)
+  # usage: version_ge_sortv "20.10.12" "20.10.10"
+  local a="$1"
+  local b="$2"
+  [ "$(printf '%s\n' "$b" "$a" | sort -V | head -n1)" = "$b" ]
+}
+
+check_docker_versions_or_install() {
+  # Docker present?
+  if ! command -v docker >/dev/null 2>&1; then
+    log "Docker not found → installing..."
+    install_or_upgrade_docker
+  fi
+
+  # Compose present?
+  if ! docker compose version >/dev/null 2>&1; then
+    log "Docker Compose v2 not found → installing..."
+    install_or_upgrade_docker
+  fi
+
+  # Parse docker version
+  local docker_ver compose_ver
+  docker_ver="$(docker --version | awk '{print $3}' | tr -d ',')"
+  compose_ver="$(docker compose version | awk '{print $4}')"
+
+  log "Docker detected:        ${docker_ver} (min ${MIN_DOCKER_VERSION})"
+  log "Docker Compose detected:${compose_ver} (min ${MIN_COMPOSE_VERSION})"
+
+  if ! version_ge_sortv "$docker_ver" "$MIN_DOCKER_VERSION"; then
+    log "Docker too old → upgrading..."
+    install_or_upgrade_docker
+  fi
+
+  # re-check compose after possible install
+  compose_ver="$(docker compose version | awk '{print $4}')"
+  if ! version_ge_sortv "$compose_ver" "$MIN_COMPOSE_VERSION"; then
+    log "Docker Compose too old → upgrading..."
+    install_or_upgrade_docker
+  fi
+
+  log "Docker/Compose meet minimum requirements."
+}
+
+run_dev_pg_dump_chatwoot() {
+  need_cmd ssh
+
+  if [ -z "${DEV_SSH_PASS:-}" ]; then
+    log "DEV_SSH_PASS not set → skipping dev dump run."
+    log "If you want automation: export DEV_SSH_PASS='...'"
+    return 0
+  fi
+
+  if ! command -v sshpass >/dev/null 2>&1; then
+    log "Installing sshpass..."
+    $SUDO apt-get update -y
+    $SUDO apt-get install -y sshpass
+  fi
+
+  log "Running ${DEV_DUMP_COMMAND} on DEV (${DEV_USER}@${DEV_HOST})..."
+  sshpass -p "$DEV_SSH_PASS" ssh -o StrictHostKeyChecking=no "${DEV_USER}@${DEV_HOST}" \
+    "command -v ${DEV_DUMP_COMMAND} >/dev/null 2>&1 && ${DEV_DUMP_COMMAND}" \
+    || log "WARNING: dev dump failed or command missing (you can run manually)."
+}
+
+clone_repo_main() {
+  need_cmd git
+
+  if [ -d "$REPO_DIR/.git" ]; then
+    log "Repo exists at $REPO_DIR → updating..."
+    cd "$REPO_DIR"
+    git fetch origin --prune
+    git checkout "$APP_BRANCH"
+    git pull --ff-only origin "$APP_BRANCH" || true
+  else
+    log "Cloning repo into $REPO_DIR..."
+    git clone "$REPO_SSH_URL" "$REPO_DIR"
+    cd "$REPO_DIR"
+    git checkout "$APP_BRANCH"
+  fi
+}
+
+apply_env_overrides() {
+  if [ -z "${TARGET_ENV_OVERRIDES_FILE:-}" ]; then
+    log "TARGET_ENV_OVERRIDES_FILE not set → skipping .env overrides."
+    return 0
+  fi
+  [ -f "$TARGET_ENV_OVERRIDES_FILE" ] || die "Overrides file not found: $TARGET_ENV_OVERRIDES_FILE"
+
+  cd "$REPO_DIR"
+  [ -f ".env" ] || die ".env not found in repo"
+
+  log "Applying .env overrides from: $TARGET_ENV_OVERRIDES_FILE"
+  log "Note: Values may reference current env vars using \$VAR or \${VAR}. Use \\$ to escape a literal dollar."
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" != *=* ]] && continue
+
+    key="${line%%=*}"
+    val="${line#*=}"
+
+    # trim whitespace around key
+    key="$(printf '%s' "$key" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+    # Expand $VARS in the value (from the current environment)
+    expanded_val="$(expand_env_vars "$val")"
+
+    # Escape for sed replacement
+    esc_val="$(printf '%s' "$expanded_val" | sed 's/[\/&]/\\&/g')"
+
+    if grep -qE "^${key}=" .env; then
+      sed -i "s|^${key}=.*|${key}=${esc_val}|" .env
+    else
+      printf "\n%s=%s\n" "$key" "$expanded_val" >> .env
+    fi
+  done < "$TARGET_ENV_OVERRIDES_FILE"
+
+  log ".env overrides applied."
+}
+
+extract_db_exports_from_git() {
+  cd "$REPO_DIR"
+
+  rm -rf "$EXPORTS_EXTRACT_DIR"
+  mkdir -p "$EXPORTS_EXTRACT_DIR"
+
+  log "Extracting '${EXPORTS_BRANCH}' via git archive → $EXPORTS_EXTRACT_DIR"
+  git fetch origin "$EXPORTS_BRANCH" || true
+
+  git archive --remote="$REPO_SSH_URL" "$EXPORTS_BRANCH" > "${EXPORTS_EXTRACT_DIR}/db_exports.tar"
+  tar -xf "${EXPORTS_EXTRACT_DIR}/db_exports.tar" -C "$EXPORTS_EXTRACT_DIR"
+
+  [ -d "${EXPORTS_EXTRACT_DIR}/exports" ] || die "exports/ folder not found in extracted archive."
+
+  log "Exports extracted:"
+  ls -lah "${EXPORTS_EXTRACT_DIR}/exports"
+}
+
+# Prepare Chatwoot DB (creates chatwoot_production + tables)
+chatwoot_db_prepare() {
+  cd "$REPO_DIR"
+  log "Running: docker compose run --rm rails bundle exec rails db:chatwoot_prepare"
+  docker compose -p "$COMPOSE_PROJECT" run --rm rails bundle exec rails db:chatwoot_prepare
+}
+
+docker_pull_images() {
+  cd "$REPO_DIR"
+  log "Pulling docker images..."
+  docker compose -p "$COMPOSE_PROJECT" pull
+}
+
+start_postgres_only() {
+  cd "$REPO_DIR"
+  log "Starting postgres only..."
+  docker compose -p "$COMPOSE_PROJECT" up -d "$POSTGRES_SERVICE"
+}
+
+get_postgres_container_id() {
+  cd "$REPO_DIR"
+  docker compose -p "$COMPOSE_PROJECT" ps -q "$POSTGRES_SERVICE"
+}
+
+wait_for_postgres_ready() {
+  local cid="$1"
+  log "Waiting for Postgres readiness..."
+  for i in {1..45}; do
+    if docker exec "$cid" pg_isready -U postgres >/dev/null 2>&1; then
+      log "Postgres ready."
+      return 0
+    fi
+    sleep 1
+  done
+  die "Postgres did not become ready in time."
+}
+
+restore_pg_dumps() {
+  cd "${EXPORTS_EXTRACT_DIR}/exports"
+
+  local roles_file middleware_file install_file
+  roles_file="$(ls -1 02_globals_roles_permissions_*.sql.gz | head -n 1 || true)"
+  middleware_file="$(ls -1 03_sw_agenthub_middleware_SCHEMAONLY_*.sql.gz | head -n 1 || true)"
+  install_file="$(ls -1 01_chatwoot_production_installation_configs_DATAONLY_*.sql.gz | head -n 1 || true)"
+
+  [ -n "$roles_file" ] || die "roles dump missing"
+  [ -n "$middleware_file" ] || die "middleware dump missing"
+  [ -n "$install_file" ] || die "installation configs dump missing"
+
+  local cid
+  cid="$(get_postgres_container_id)"
+  [ -n "$cid" ] || die "postgres container ID not found"
+
+  wait_for_postgres_ready "$cid"
+
+  log "Restoring (1/3) globals roles/perms: $roles_file"
+  gunzip -c "$roles_file" | docker exec -i "$cid" psql -U postgres || true
+
+  log "Restoring (2/3) middleware DB: $middleware_file"
+  docker exec -i "$cid" psql -U postgres -tc "SELECT 1 FROM pg_database WHERE datname='${MIDDLEWARE_DB}';" \
+    | grep -q 1 || docker exec -i "$cid" psql -U postgres -c "CREATE DATABASE ${MIDDLEWARE_DB};"
+
+  gunzip -c "$middleware_file" | docker exec -i "$cid" psql -U postgres -d "$MIDDLEWARE_DB"
+
+  log "Restoring (3/3) installation_configs DATA: $install_file"
+  docker exec -i "$cid" psql -U postgres -d "$CHATWOOT_DB" \
+    -c "TRUNCATE TABLE public.${INSTALL_TABLE} RESTART IDENTITY;" || true
+
+  gunzip -c "$install_file" | docker exec -i "$cid" psql -U postgres -d "$CHATWOOT_DB"
+
+  log "PG restore complete."
+}
+
+build_middleware_image() {
+  cd "$REPO_DIR/middleware"
+  log "Building middleware image (no cache)..."
+  docker build --no-cache -t ah-middleware .
+}
+
+start_middleware_only() {
+  cd "$REPO_DIR"
+  log "Starting middleware only (force recreate)..."
+  docker compose -p "$COMPOSE_PROJECT" up -d --force-recreate ah-middleware
+}
+
+start_all_containers() {
+  cd "$REPO_DIR"
+  log "Starting all containers (force recreate)..."
+  docker compose -p "$COMPOSE_PROJECT" up -d --force-recreate
+}
+
+# ============================================================
+# MAIN
+# ============================================================
+ensure_sudo
+need_cmd tar
+need_cmd gunzip
+need_cmd sort
+need_cmd awk
+need_cmd sed
+
+log "=== FRESH PROD INSTALL START ==="
+
+check_docker_versions_or_install
+run_dev_pg_dump_chatwoot
+clone_repo_main
+apply_env_overrides
+extract_db_exports_from_git
+
+# before we pull images
+chatwoot_db_prepare
+
+docker_pull_images
+start_postgres_only
+restore_pg_dumps
+build_middleware_image
+start_middleware_only
+start_all_containers
+
+log "FRESH PROD INSTALL COMPLETE"
+log "Repo: $REPO_DIR"
+log "Exports extracted: $EXPORTS_EXTRACT_DIR/exports"
+

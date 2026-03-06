@@ -1,0 +1,163 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ===== CONFIG =====
+CONTAINER_NAME="root-postgres-1"           # Postgres container name
+PGUSER="postgres"                          # Postgres user
+PGPASSWORD="strong-pg-pass"                # <<< Password IN SCRIPT (your choice)
+BACKUP_REPO_DIR="/root/agent-hub-repo/"     # Path to backup clone
+BRANCH="${AGENT_HUB_ENV}_db_backups"        # Backup-only branch
+
+# List all DBs you want to back up
+DATABASES=("chatwoot_production" "sw_agenthub_middleware")
+
+RETENTION_DAYS=3                           # Delete dumps older than N days
+
+# Cron-safe PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# ===== HELPERS =====
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+die() { echo "ERROR: $*" >&2; exit 1; }
+
+# Throws error if environment variable is not defined or invalid
+case "${AGENT_HUB_ENV:?AGENT_HUB_ENV must be set}" in
+  dev|staging|prod) ;;
+  *) die "AGENT_HUB_ENV must be one of: dev, staging, prod" ;;
+esac
+
+# Deletes files where the date in the filename is older than RETENTION_DAYS
+# Format expected: DBNAME_YYYY-MM-DD_HH-MM-SS.sql.gz
+delete_old_backups_by_filename_date() {
+  local db="$1"
+  local cutoff_epoch
+  cutoff_epoch="$(date -d "-${RETENTION_DAYS} days" +%s)"
+
+  shopt -s nullglob
+  for f in "${BACKUP_REPO_DIR}/${db}"_*.sql.gz; do
+    local base ts_str ts_date ts_time file_epoch
+
+    base="$(basename "$f")"
+    ts_str="$(echo "$base" | sed -nE "s/^${db}_([0-9]{4}-[0-9]{2}-[0-9]{2})_([0-9]{2}-[0-9]{2}-[0-9]{2})\.sql\.gz$/\1_\2/p")"
+
+    if [[ -z "$ts_str" ]]; then
+      log "Skipping (unexpected filename format): $base"
+      continue
+    fi
+
+    ts_date="${ts_str%%_*}"
+    ts_time="${ts_str#*_}"
+    ts_time="${ts_time//-/:}"
+
+    file_epoch="$(date -d "${ts_date} ${ts_time}" +%s 2>/dev/null || echo 0)"
+    if [[ "$file_epoch" -eq 0 ]]; then
+      log "Skipping (date parse failed): $base"
+      continue
+    fi
+
+    if [[ "$file_epoch" -lt "$cutoff_epoch" ]]; then
+      log "Deleting old backup: $base"
+      rm -f "$f"
+    fi
+  done
+  shopt -u nullglob
+}
+
+# ===== STASH / RESTORE LOGIC =====
+ORIG_BRANCH=""
+STASHED=0
+STASH_REF=""
+
+restore_worktree() {
+  # Always try to return to where we started.
+  set +e
+
+  if [[ -n "$ORIG_BRANCH" ]]; then
+    git checkout -q "$ORIG_BRANCH" 2>/dev/null || true
+  fi
+
+  if [[ "$STASHED" -eq 1 ]]; then
+    # Put back the stash we created (prefer ref if we captured it)
+    if [[ -n "$STASH_REF" ]]; then
+      git stash pop -q "$STASH_REF" 2>/dev/null || {
+        log "⚠️  Stash restore had conflicts. Your stash is still available in: git stash list"
+      }
+    else
+      git stash pop -q 2>/dev/null || {
+        log "⚠️  Stash restore had conflicts. Your stash is still available in: git stash list"
+      }
+    fi
+  fi
+
+  set -e
+}
+
+# ===== SCRIPT =====
+timestamp="$(date +"%Y-%m-%d_%H-%M-%S")"
+
+cd "$BACKUP_REPO_DIR"
+
+# Ensure we're inside a git repo
+git rev-parse --is-inside-work-tree >/dev/null 2>&1 || die "Not a git repo: $BACKUP_REPO_DIR"
+
+# Capture original branch (or detached HEAD marker)
+ORIG_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+if [[ -z "$ORIG_BRANCH" ]]; then
+  ORIG_BRANCH="HEAD"
+fi
+
+# Always restore on exit (success or failure)
+trap restore_worktree EXIT
+
+# Stash if there are local changes (tracked or untracked)
+if ! git diff --quiet || ! git diff --cached --quiet || [[ -n "$(git ls-files --others --exclude-standard)" ]]; then
+  log "Local changes detected → stashing (including untracked files)..."
+  # Create stash and capture its ref if possible
+  # Note: output often contains "stash@{0}"
+  out="$(git stash push -u -m "POSTGRES_GIT_BACKUP auto-stash ${timestamp}" 2>&1)" || die "git stash failed: $out"
+  STASHED=1
+  STASH_REF="$(echo "$out" | sed -nE 's/.*(stash@\{[0-9]+\}).*/\1/p' | head -n 1)"
+  log "✅ Stashed changes (${STASH_REF:-latest stash})."
+else
+  log "No local changes to stash."
+fi
+
+# Make sure backup branch exists locally; fetch it
+git fetch origin "$BRANCH" >/dev/null 2>&1 || true
+
+# Checkout backup branch
+git checkout "$BRANCH"
+
+# Update backup branch
+git pull --ff-only origin "$BRANCH" || true
+
+for DB in "${DATABASES[@]}"; do
+  backup_filename="${DB}_${timestamp}.sql.gz"
+  log "Dumping database: $DB → $backup_filename"
+
+  docker exec -e PGPASSWORD="$PGPASSWORD" "$CONTAINER_NAME" \
+    pg_dump -U "$PGUSER" "$DB" \
+    | gzip > "$backup_filename"
+
+  # Delete old backups (this removes files in working tree)
+  if [[ "$RETENTION_DAYS" -gt 0 ]]; then
+    delete_old_backups_by_filename_date "$DB"
+  fi
+
+  git add "$backup_filename"
+done
+
+# Also stage deletions (important!)
+git add -A
+
+if git diff --cached --quiet; then
+  log "Nothing new to commit."
+else
+  git commit -m "Postgres backup at ${timestamp}"
+  git push origin "$BRANCH"
+fi
+
+log "Backup complete. Restoring your original branch + changes..."
+# (Restoration happens automatically via the EXIT trap)
+

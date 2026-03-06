@@ -1,0 +1,147 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# =========================
+# CONFIG
+# =========================
+CONTAINER_NAME="root-postgres-1"       # Postgres container name
+PGUSER="postgres"                      # Postgres user
+PGPASSWORD="strong-pg-pass"            # Postgres password
+
+BACKUP_REPO_DIR="/root/agent-hub-repo" # repo clone on the server
+BRANCH="db_exports"                    # orphan branch for exports
+
+CHATWOOT_DB="chatwoot_production"
+INSTALL_TABLE="installation_configs"   # Chatwoot table (plural)
+MIDDLEWARE_DB="sw_agenthub_middleware"
+
+EXPORT_DIR="exports"
+
+# Cron-safe PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+
+# =========================
+# HELPERS
+# =========================
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+# =========================
+# SCRIPT
+# =========================
+timestamp="$(date +"%Y-%m-%d_%H-%M-%S")"
+cd "$BACKUP_REPO_DIR"
+
+# Remember where we started so we always go back
+ORIG_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")"
+ORIG_COMMIT="$(git rev-parse HEAD 2>/dev/null || echo "")"
+
+# Stash if needed (tracked + untracked) so checkout never fails
+STASH_CREATED=0
+STASH_REF=""
+
+cleanup() {
+  set +e
+
+  # Return to original branch (or commit if detached / unknown)
+  if [[ -n "$ORIG_BRANCH" && "$ORIG_BRANCH" != "HEAD" ]]; then
+    git checkout -q "$ORIG_BRANCH" 2>/dev/null || true
+  elif [[ -n "$ORIG_COMMIT" ]]; then
+    git checkout -q "$ORIG_COMMIT" 2>/dev/null || true
+  fi
+
+  # Restore stash if we made one
+  if [[ "$STASH_CREATED" -eq 1 ]]; then
+    log "Restoring stashed changes..."
+    # Try pop first (removes stash entry); if conflicts or fails, keep stash and just apply
+    git stash pop -q "$STASH_REF" 2>/dev/null || {
+      log "NOTE: stash pop had conflicts or failed; leaving stash intact and attempting apply."
+      git stash apply -q "$STASH_REF" 2>/dev/null || true
+      log "If you need it manually: git stash list && git stash pop/apply <ref>"
+    }
+  fi
+}
+trap cleanup EXIT
+
+# If repo has any changes (including untracked), stash them
+if ! git diff --quiet || ! git diff --cached --quiet || [[ -n "$(git status --porcelain)" ]]; then
+  log "Local changes detected → stashing (including untracked)..."
+  git stash push -u -m "auto-stash db_exports @ ${timestamp}" >/dev/null
+  STASH_REF="stash@{0}"
+  STASH_CREATED=1
+fi
+
+# Make sure branch exists locally / fetch latest
+git fetch origin --prune
+
+# Checkout branch (create it if missing locally but exists on origin)
+if git show-ref --verify --quiet "refs/heads/${BRANCH}"; then
+  git checkout "$BRANCH"
+else
+  if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
+    git checkout -b "$BRANCH" --track "origin/$BRANCH"
+  else
+    echo "ERROR: Branch '$BRANCH' does not exist locally or on origin."
+    echo "Create and push the orphan branch first, then re-run."
+    exit 1
+  fi
+fi
+
+git pull --ff-only origin "$BRANCH" || true
+
+# Ensure exports directory exists
+mkdir -p "$EXPORT_DIR"
+
+# Empty exports folder every run (your requested behavior)
+log "Clearing ${EXPORT_DIR}/..."
+rm -rf "${EXPORT_DIR:?}/"*
+
+# ------------------------------------------------------------
+# 1) Dump DATA ONLY from installation_configs in chatwoot_production
+# ------------------------------------------------------------
+dump1="${EXPORT_DIR}/01_${CHATWOOT_DB}_${INSTALL_TABLE}_DATAONLY_${timestamp}.sql.gz"
+log "Dumping DATA ONLY table: ${CHATWOOT_DB}.public.${INSTALL_TABLE} → ${dump1}"
+
+docker exec -e PGPASSWORD="$PGPASSWORD" "$CONTAINER_NAME" \
+  pg_dump -U "$PGUSER" -d "$CHATWOOT_DB" \
+    --data-only \
+    --table="public.${INSTALL_TABLE}" \
+    --column-inserts \
+  | gzip > "$dump1"
+
+# ------------------------------------------------------------
+# 2) Dump GLOBALS (roles + permissions)
+# ------------------------------------------------------------
+dump2="${EXPORT_DIR}/02_globals_roles_permissions_${timestamp}.sql.gz"
+log "Dumping roles + permissions (globals) → ${dump2}"
+
+docker exec -e PGPASSWORD="$PGPASSWORD" "$CONTAINER_NAME" \
+  pg_dumpall -U "$PGUSER" --globals-only \
+  | gzip > "$dump2"
+
+# ------------------------------------------------------------
+# 3) Dump ENTIRE sw_agenthub_middleware database (schema-only)
+# ------------------------------------------------------------
+dump3="${EXPORT_DIR}/03_${MIDDLEWARE_DB}_SCHEMAONLY_${timestamp}.sql.gz"
+log "Dumping SCHEMA ONLY database: ${MIDDLEWARE_DB} → ${dump3}"
+
+docker exec -e PGPASSWORD="$PGPASSWORD" "$CONTAINER_NAME" \
+  pg_dump -U "$PGUSER" -d "$MIDDLEWARE_DB" --schema-only \
+  | gzip > "$dump3"
+
+# Stage everything in exports/
+git add "$EXPORT_DIR"
+
+# Commit + push
+if git diff --cached --quiet; then
+  log "Nothing new to commit."
+else
+  git commit -m "db_exports bundle @ ${timestamp}"
+  git push origin "$BRANCH"
+fi
+
+log "✅ Done."
+log "Created:"
+log "  - $dump1"
+log "  - $dump2"
+log "  - $dump3"
+

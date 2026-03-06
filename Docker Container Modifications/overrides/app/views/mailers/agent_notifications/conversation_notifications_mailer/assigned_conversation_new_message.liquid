@@ -1,0 +1,27 @@
+{% if logo_url %}
+  {% assign host = 'https://chat.servicewhale.com' %}
+  {% assign full_logo_url = host | append: logo_url %}
+  {%- comment -%} replace spaces with %20 {%- endcomment -%}
+  {% assign full_logo_url = full_logo_url | replace: ' ', '%20' %}
+
+  <p style="margin: 0 0 0 0;">
+    <img src="{{ full_logo_url }}"
+         width="120"
+         height="60"
+         alt="{{ inbox.name }} logo"
+         style="display:block; max-width:120px; max-height:60px;" />
+  </p>
+{% endif %}
+
+<p>Hi {{user.available_name}},</p>
+
+<p>You have received a new message in your assigned conversation (<strong>{{ inbox.name }}</strong> channel).</p>
+
+<!--
+<p>
+Click <a href="{{action_url}}">here</a> to get cracking.
+</p>
+-->
+<p>
+<a href="{{action_url}}">View Message</a>
+</p>

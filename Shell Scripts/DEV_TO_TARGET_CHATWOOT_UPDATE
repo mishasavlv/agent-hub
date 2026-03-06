@@ -1,0 +1,332 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$HOME"
+
+# ============================================================
+# UPDATE / REINSTALL Chatwoot from DEV dumps
+# - Rebuilds containers/images
+# - Re-imports ONLY installation_configs into chatwoot_production
+# - Applies target_env_overrides with ENV VAR EXPANSION (e.g. FOO=${BAR})
+# ============================================================
+
+# ---------------------------
+# DEV SSH (runs pg_dump_chatwoot)
+# ---------------------------
+DEV_HOST="45.55.35.252"
+DEV_USER="root"
+DEV_SSH_PASS="g=!4WpL=**9r!cr"
+DEV_DUMP_COMMAND="PG_DUMP_CHATWOOT"
+
+# ---------------------------
+# Repo
+# ---------------------------
+REPO_SSH_URL="git@bitbucket.org:servicewhale-team/sw-livechat.git"
+APP_BRANCH="main"
+EXPORTS_BRANCH="db_exports"
+
+# ---------------------------
+# Local paths
+# ---------------------------
+REPO_DIR="$HOME/agent-hub-repo"
+EXPORTS_EXTRACT_DIR="$HOME/db_exports_extract"
+
+# Env overrides file
+TARGET_ENV_OVERRIDES_FILE="$REPO_DIR/target_env_overrides"
+
+# Docker compose
+COMPOSE_PROJECT="root"
+POSTGRES_SERVICE="postgres"
+RAILS_SERVICE="rails"
+MIDDLEWARE_SERVICE="ah-middleware"
+
+# DB restore
+CHATWOOT_DB="chatwoot_production"
+INSTALL_TABLE="installation_configs"
+
+# ---------------------------
+# Helpers
+# ---------------------------
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+need_cmd() {
+  command -v "$1" >/dev/null 2>&1 || {
+    echo "ERROR: Missing required command: $1" >&2
+    exit 1
+  }
+}
+
+die() { log "ERROR: $*"; exit 1; }
+
+ensure_sudo() {
+  if [ "$(id -u)" -eq 0 ]; then
+    SUDO=""
+  else
+    SUDO="sudo"
+  fi
+}
+
+# Expand $VARNAME or ${VARNAME} using current process environment.
+# - Supports escaping: use \$ to keep a literal '$'
+# - Rejects command substitutions: $(...) or backticks
+expand_env_vars() {
+  local s="$1"
+
+  # Reject command substitution for safety
+  if [[ "$s" == *'$('* || "$s" == *'`'* ]]; then
+    die "Overrides value contains command substitution (not allowed): $s"
+  fi
+
+  # Preserve escaped dollars '\$' by swapping to a placeholder first
+  local placeholder=$'\001'
+  s="${s//\\$/${placeholder}}"
+
+  local re='\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?'
+  while [[ "$s" =~ $re ]]; do
+    local token="${BASH_REMATCH[0]}"   # $HOME or ${HOME}
+    local name="${BASH_REMATCH[1]}"    # HOME
+    local value="${!name-}"            # empty if undefined
+    s="${s//$token/$value}"
+  done
+
+  # Restore escaped dollars
+  s="${s//${placeholder}/$}"
+  printf '%s' "$s"
+}
+
+install_sshpass_if_missing() {
+  if ! command -v sshpass >/dev/null 2>&1; then
+    log "Installing sshpass..."
+    $SUDO apt-get update -y
+    $SUDO apt-get install -y sshpass
+  fi
+}
+
+run_dev_pg_dump_chatwoot() {
+  log "Running ${DEV_DUMP_COMMAND} on DEV (${DEV_USER}@${DEV_HOST})..."
+  install_sshpass_if_missing
+
+  sshpass -p "$DEV_SSH_PASS" ssh -o StrictHostKeyChecking=no "${DEV_USER}@${DEV_HOST}" \
+    "command -v ${DEV_DUMP_COMMAND} >/dev/null 2>&1 && ${DEV_DUMP_COMMAND}" \
+    || {
+      log "WARNING: dev dump failed or command missing on DEV."
+      log "You can SSH in and run it manually: ${DEV_DUMP_COMMAND}"
+    }
+}
+
+stop_and_remove_everything() {
+  log "Stopping/removing ALL running containers..."
+
+  local all_containers
+  all_containers="$(docker ps -aq || true)"
+
+  if [ -n "$all_containers" ]; then
+    docker stop $all_containers || true
+    docker rm -f $all_containers || true
+  else
+    log "No containers to stop/remove."
+  fi
+
+  log "Removing images (chatwoot/redis/pgvector/middleware + anything else referenced)..."
+  local all_images
+  all_images="$(docker images -aq || true)"
+  if [ -n "$all_images" ]; then
+    docker rmi -f $all_images || true
+  else
+    log "No images to remove."
+  fi
+
+  log "Docker containers/images cleaned."
+}
+
+delete_and_clone_repo() {
+  need_cmd git
+
+  log "Deleting current repo folder: $REPO_DIR"
+  rm -rf "$REPO_DIR"
+
+  log "Cloning repo into $REPO_DIR..."
+  git clone "$REPO_SSH_URL" "$REPO_DIR"
+  cd "$REPO_DIR"
+  git checkout "$APP_BRANCH"
+  git pull --ff-only origin "$APP_BRANCH" || true
+}
+
+apply_env_overrides() {
+  cd "$REPO_DIR"
+
+  if [ ! -f "$TARGET_ENV_OVERRIDES_FILE" ]; then
+    log "No target_env_overrides found at: $TARGET_ENV_OVERRIDES_FILE"
+    log "Skipping .env overrides."
+    return 0
+  fi
+
+  if [ ! -f ".env" ]; then
+    die ".env not found in repo at $REPO_DIR/.env"
+  fi
+
+  log "Applying .env overrides from: $TARGET_ENV_OVERRIDES_FILE"
+  log "Note: Values may reference current env vars using \$VAR or \${VAR}. Use \\$ to escape a literal dollar."
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ -z "$line" ]] && continue
+    [[ "$line" =~ ^[[:space:]]*# ]] && continue
+    [[ "$line" != *=* ]] && continue
+
+    key="${line%%=*}"
+    val="${line#*=}"
+
+    # trim whitespace around key
+    key="$(printf '%s' "$key" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+
+    # Expand env vars in the override value
+    expanded_val="$(expand_env_vars "$val")"
+
+    # Escape for sed replacement
+    esc_val="$(printf '%s' "$expanded_val" | sed 's/[\/&]/\\&/g')"
+
+    if grep -qE "^${key}=" .env; then
+      sed -i "s|^${key}=.*|${key}=${esc_val}|" .env
+    else
+      printf "\n%s=%s\n" "$key" "$expanded_val" >> .env
+    fi
+  done < "$TARGET_ENV_OVERRIDES_FILE"
+
+  log ".env overrides applied."
+}
+
+extract_db_exports_from_git() {
+  cd "$REPO_DIR"
+
+  rm -rf "$EXPORTS_EXTRACT_DIR"
+  mkdir -p "$EXPORTS_EXTRACT_DIR"
+
+  log "Extracting '${EXPORTS_BRANCH}' via git archive → $EXPORTS_EXTRACT_DIR"
+  git fetch origin "$EXPORTS_BRANCH" || true
+
+  git archive --remote="$REPO_SSH_URL" "$EXPORTS_BRANCH" > "${EXPORTS_EXTRACT_DIR}/db_exports.tar"
+  tar -xf "${EXPORTS_EXTRACT_DIR}/db_exports.tar" -C "$EXPORTS_EXTRACT_DIR"
+
+  if [ ! -d "${EXPORTS_EXTRACT_DIR}/exports" ]; then
+    die "exports/ folder not found in extracted archive."
+  fi
+
+  log "Exports extracted:"
+  ls -lah "${EXPORTS_EXTRACT_DIR}/exports"
+}
+
+docker_pull_images() {
+  cd "$REPO_DIR"
+  log "Pulling docker images..."
+  docker compose -p "$COMPOSE_PROJECT" pull
+}
+
+start_postgres() {
+  cd "$REPO_DIR"
+  log "Starting postgres..."
+  docker compose -p "$COMPOSE_PROJECT" up -d "$POSTGRES_SERVICE"
+}
+
+start_rails() {
+  cd "$REPO_DIR"
+  log "Starting rails..."
+  docker compose -p "$COMPOSE_PROJECT" up -d "$RAILS_SERVICE"
+}
+
+wait_for_postgres_ready() {
+  cd "$REPO_DIR"
+  local cid
+  cid="$(docker compose -p "$COMPOSE_PROJECT" ps -q "$POSTGRES_SERVICE")"
+  [ -n "$cid" ] || die "postgres container ID not found"
+
+  log "Waiting for Postgres readiness..."
+  for i in {1..60}; do
+    if docker exec "$cid" pg_isready -U postgres >/dev/null 2>&1; then
+      log "Postgres ready."
+      return 0
+    fi
+    sleep 1
+  done
+  die "Postgres did not become ready in time."
+}
+
+run_chatwoot_prepare() {
+  log "Running db:chatwoot_prepare inside rails container..."
+  docker exec -it "${COMPOSE_PROJECT}-rails-1" sh -lc \
+    'RAILS_ENV=production bundle exec rails db:chatwoot_prepare'
+  log "db:chatwoot_prepare complete."
+}
+
+restore_installation_configs_only() {
+  cd "${EXPORTS_EXTRACT_DIR}/exports"
+
+  local install_file
+  install_file="$(ls -1 01_chatwoot_production_installation_configs_DATAONLY_*.sql.gz | head -n 1 || true)"
+  [ -n "$install_file" ] || die "installation configs dump missing"
+
+  cd "$REPO_DIR"
+  local pg_cid
+  pg_cid="$(docker compose -p "$COMPOSE_PROJECT" ps -q "$POSTGRES_SERVICE")"
+  [ -n "$pg_cid" ] || die "postgres container ID not found"
+
+  log "Restoring ONLY installation_configs into ${CHATWOOT_DB}: $install_file"
+  docker exec -i "$pg_cid" psql -U postgres -d "$CHATWOOT_DB" \
+    -c "TRUNCATE TABLE public.${INSTALL_TABLE} RESTART IDENTITY;" || true
+
+  gunzip -c "${EXPORTS_EXTRACT_DIR}/exports/${install_file}" \
+    | docker exec -i "$pg_cid" psql -U postgres -d "$CHATWOOT_DB"
+
+  log "installation_configs restore complete."
+}
+
+build_middleware_image() {
+  cd "$REPO_DIR/middleware"
+  log "Building middleware image (no cache)..."
+  docker build --no-cache -t ah-middleware .
+}
+
+start_middleware() {
+  cd "$REPO_DIR"
+  log "Starting middleware (force recreate)..."
+  docker compose -p "$COMPOSE_PROJECT" up -d --force-recreate "$MIDDLEWARE_SERVICE"
+}
+
+start_all() {
+  cd "$REPO_DIR"
+  log "Starting all containers (force recreate)..."
+  docker compose -p "$COMPOSE_PROJECT" up -d --force-recreate
+}
+
+# ============================================================
+# MAIN
+# ============================================================
+ensure_sudo
+need_cmd docker
+need_cmd tar
+need_cmd gunzip
+need_cmd sed
+
+log "=== UPDATE / REINSTALL START ==="
+
+run_dev_pg_dump_chatwoot
+stop_and_remove_everything
+delete_and_clone_repo
+apply_env_overrides
+extract_db_exports_from_git
+docker_pull_images
+
+start_postgres
+wait_for_postgres_ready
+
+start_rails
+run_chatwoot_prepare
+
+restore_installation_configs_only
+
+build_middleware_image
+start_middleware
+start_all
+
+log "UPDATE / REINSTALL COMPLETE"
+log "Repo: $REPO_DIR"
+log "Exports extracted: $EXPORTS_EXTRACT_DIR/exports"
+

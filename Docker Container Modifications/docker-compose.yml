@@ -1,0 +1,213 @@
+version: '3'
+
+services:
+  base: &base
+    image: chatwoot/chatwoot:v4.10.1
+    env_file: .env ## Change this file for customized env variables
+    volumes:
+      - storage_data:/app/storage
+
+  rails:
+    <<: *base
+    depends_on:
+      - postgres
+      - redis
+    ports:
+      - '127.0.0.1:3000:3000'
+    volumes:
+      # mount directory with custom branding into container
+      - ./sw_branding:/app/public/branding:ro
+      # setting custom default installation configs key values for daily db seeding
+      - ./overrides/config/installation_config.yml:/app/config/installation_config.yml:ro
+      - ./overrides/enterprise/config/premium_installation_config.yml:/app/enterprise/config/premium_installation_config.yml
+      # custom branding
+      - ./overrides/public/favicon.ico:/app/public/favicon.ico:ro
+      - ./overrides/public/favicon-96x96.png:/app/public/favicon-96x96.png:ro
+      - ./overrides/public/web-app-manifest-512x512.png:/app/public/favicon-512x512.png:ro
+      - ./overrides/public/web-app-manifest-192x192.png:/app/public/android-icon-192x192.png:ro
+      - ./overrides/public/apple-touch-icon.png:/app/public/apple-touch-icon.png:ro
+      - ./overrides/public/site.webmanifest:/app/public/manifest.json:ro
+      - ./overrides/favicon.svg:/app/public/favicon.svg:ro
+      - ./overrides/public/favicon-16x16.png:/app/public/favicon-16x16.png:ro
+      - ./overrides/public/favicon-32x32.png:/app/public/favicon-32x32.png:ro
+      - ./overrides/public/ms-icon-310x310.png:/app/public/ms-icon-310x310.png:ro
+      - ./overrides/public/apple-icon-precomposed.png:/app/public/apple-icon-precomposed.png:ro
+      - ./overrides/public/apple-icon.png:/app/public/apple-icon.png:ro
+      - ./overrides/public/apple-icon-180x180.png:/app/public/apple-icon-180x180.png:ro
+      - ./overrides/public/apple-touch-icon-precomposed.png:/app/public/apple-touch-icon-precomposed.png:ro
+      - ./overrides/public/apple-icon-152x152.png:/app/public/apple-icon-152x152.png:ro
+      - ./overrides/public/ms-icon-150x150.png:/app/public/ms-icon-150x150.png:ro
+      - ./overrides/public/android-icon-144x144.png:/app/public/android-icon-144x144.png:ro
+      - ./overrides/public/ms-icon-144x144.png:/app/public/ms-icon-144x144.png:ro
+      - ./overrides/public/apple-icon-144x144.png:/app/public/apple-icon-144x144.png:ro
+      - ./overrides/public/apple-icon-120x120.png:/app/public/apple-icon-120x120.png:ro
+      - ./overrides/public/apple-icon-114x114.png:/app/public/apple-icon-114x114.png:ro
+      - ./overrides/public/android-icon-96x96.png:/app/public/android-icon-96x96.png:ro
+      - ./overrides/public/apple-icon-76x76.png:/app/public/apple-icon-76x76.png:ro
+      - ./overrides/public/apple-icon-72x72.png:/app/public/apple-icon-72x72.png:ro
+      - ./overrides/public/android-icon-72x72.png:/app/public/android-icon-72x72.png:ro
+      - ./overrides/public/ms-icon-70x70.png:/app/public/ms-icon-70x70.png:ro
+      - ./overrides/public/apple-icon-60x60.png:/app/public/apple-icon-60x60.png:ro
+      - ./overrides/public/apple-icon-57x57.png:/app/public/apple-icon-57x57.png:ro
+      - ./overrides/public/android-icon-48x48.png:/app/public/android-icon-48x48.png:ro
+      - ./overrides/public/android-icon-36x36.png:/app/public/android-icon-36x36.png:ro
+      - ./overrides/public/favicon-badge-96x96.png:/app/public/favicon-badge-96x96.png:ro
+      - ./overrides/public/favicon-badge-32x32.png:/app/public/favicon-badge-32x32.png:ro
+      - ./overrides/public/favicon-badge-16x16.png:/app/public/favicon-badge-16x16.png:ro
+      # pre chat form enabled for web chat widget by default, with custom default fields
+      - ./overrides/app/models/channel/web_widget.rb:/app/app/models/channel/web_widget.rb:ro
+      - ./overrides/app/javascript/dashboard/helper/preChat.js:/app/app/javascript/dashboard/helper/preChat.js:ro
+      # custom default features when creating an account
+      - ./overrides/config/features.yml:/app/config/features.yml:ro
+      # shell script for overriding chatwoot db
+      - ./container-scripts/set_account_feature_defaults_flags.rb:/app/scripts/set_account_feature_defaults_flags.rb:ro
+      # adding custom enterprise logos for email notifs
+      - "./overrides/public/mail/inbox-logos/Bradford White.png:/app/public/mail/inbox-logos/Bradford White.png:ro"
+      - ./overrides/public/mail/inbox-logos/Delta.png:/app/public/mail/inbox-logos/Delta.png:ro
+      - ./overrides/public/mail/inbox-logos/Essency.png:/app/public/mail/inbox-logos/Essency.png:ro
+      - "./overrides/public/mail/inbox-logos/General Electric.png:/app/public/mail/inbox-logos/General Electric.png:ro"
+      - ./overrides/public/mail/inbox-logos/Haier.png:/app/public/mail/inbox-logos/Haier.png:ro
+      - ./overrides/public/mail/inbox-logos/IKO.png:/app/public/mail/inbox-logos/IKO.png:ro
+      - ./overrides/public/mail/inbox-logos/Noritz.png:/app/public/mail/inbox-logos/Noritz.png:ro
+      - ./overrides/public/mail/inbox-logos/Website.png:/app/public/mail/inbox-logos/Website.png:ro
+      # custom email templates for email notifs
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/assigned_conversation_new_message.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/assigned_conversation_new_message.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_assignment.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_assignment.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_creation.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_creation.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_mention.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_mention.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/participating_conversation_new_message.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/participating_conversation_new_message.liquid:ro
+      # custom override for chatwoot contact merging behavior
+      - ./overrides/app/actions/contact_identify_action.rb:/app/app/actions/contact_identify_action.rb:ro
+      - ./overrides/app/mailers/application_mailer.rb:/app/app/mailers/application_mailer.rb:ro
+      # hide webhook integration from being tunable by contractors
+      - ./overrides/config/integration/apps.yml:/app/config/integration/apps.yml:ro
+    environment:
+      - NODE_ENV=production
+      - RAILS_ENV=production
+      - INSTALLATION_ENV=docker
+    entrypoint: docker/entrypoints/rails.sh
+    command: ['bundle', 'exec', 'rails', 's', '-p', '3000', '-b', '0.0.0.0']
+    restart: always
+
+  sidekiq:
+    <<: *base
+    depends_on:
+      - postgres
+      - redis
+    volumes:
+      # mount directory with custom branding into container
+      - ./sw_branding:/app/public/branding:ro
+      # setting custom default installation configs key values for daily db seeding
+      - ./overrides/config/installation_config.yml:/app/config/installation_config.yml:ro
+      - ./overrides/enterprise/config/premium_installation_config.yml:/app/enterprise/config/premium_installation_config.yml
+      # custom branding
+      - ./overrides/public/favicon.ico:/app/public/favicon.ico:ro
+      - ./overrides/public/favicon-96x96.png:/app/public/favicon-96x96.png:ro
+      - ./overrides/public/web-app-manifest-512x512.png:/app/public/favicon-512x512.png:ro
+      - ./overrides/public/web-app-manifest-192x192.png:/app/public/android-icon-192x192.png:ro
+      - ./overrides/public/apple-touch-icon.png:/app/public/apple-touch-icon.png:ro
+      - ./overrides/public/site.webmanifest:/app/public/manifest.json:ro
+      - ./overrides/favicon.svg:/app/public/favicon.svg:ro
+      - ./overrides/public/favicon-16x16.png:/app/public/favicon-16x16.png:ro
+      - ./overrides/public/favicon-32x32.png:/app/public/favicon-32x32.png:ro
+      - ./overrides/public/ms-icon-310x310.png:/app/public/ms-icon-310x310.png:ro
+      - ./overrides/public/apple-icon-precomposed.png:/app/public/apple-icon-precomposed.png:ro
+      - ./overrides/public/apple-icon.png:/app/public/apple-icon.png:ro
+      - ./overrides/public/apple-icon-180x180.png:/app/public/apple-icon-180x180.png:ro
+      - ./overrides/public/apple-touch-icon-precomposed.png:/app/public/apple-touch-icon-precomposed.png:ro
+      - ./overrides/public/apple-icon-152x152.png:/app/public/apple-icon-152x152.png:ro
+      - ./overrides/public/ms-icon-150x150.png:/app/public/ms-icon-150x150.png:ro
+      - ./overrides/public/android-icon-144x144.png:/app/public/android-icon-144x144.png:ro
+      - ./overrides/public/ms-icon-144x144.png:/app/public/ms-icon-144x144.png:ro
+      - ./overrides/public/apple-icon-144x144.png:/app/public/apple-icon-144x144.png:ro
+      - ./overrides/public/apple-icon-120x120.png:/app/public/apple-icon-120x120.png:ro
+      - ./overrides/public/apple-icon-114x114.png:/app/public/apple-icon-114x114.png:ro
+      - ./overrides/public/android-icon-96x96.png:/app/public/android-icon-96x96.png:ro
+      - ./overrides/public/apple-icon-76x76.png:/app/public/apple-icon-76x76.png:ro
+      - ./overrides/public/apple-icon-72x72.png:/app/public/apple-icon-72x72.png:ro
+      - ./overrides/public/android-icon-72x72.png:/app/public/android-icon-72x72.png:ro
+      - ./overrides/public/ms-icon-70x70.png:/app/public/ms-icon-70x70.png:ro
+      - ./overrides/public/apple-icon-60x60.png:/app/public/apple-icon-60x60.png:ro
+      - ./overrides/public/apple-icon-57x57.png:/app/public/apple-icon-57x57.png:ro
+      - ./overrides/public/android-icon-48x48.png:/app/public/android-icon-48x48.png:ro
+      - ./overrides/public/android-icon-36x36.png:/app/public/android-icon-36x36.png:ro
+      - ./overrides/public/favicon-badge-96x96.png:/app/public/favicon-badge-96x96.png:ro
+      - ./overrides/public/favicon-badge-32x32.png:/app/public/favicon-badge-32x32.png:ro
+      - ./overrides/public/favicon-badge-16x16.png:/app/public/favicon-badge-16x16.png:ro
+      # pre chat form enabled for web chat widget by default, with custom default fields
+      - ./overrides/app/models/channel/web_widget.rb:/app/app/models/channel/web_widget.rb:ro
+      - ./overrides/app/javascript/dashboard/helper/preChat.js:/app/app/javascript/dashboard/helper/preChat.js:ro
+      # custom default features when creating an account
+      - ./overrides/config/features.yml:/app/config/features.yml:ro
+      # shell script for overriding chatwoot db
+      - ./container-scripts/set_account_feature_defaults_flags.rb:/app/scripts/set_account_feature_defaults_flags.rb:ro
+      # adding custom enterprise logos for email notifs
+      - "./overrides/public/mail/inbox-logos/Bradford White.png:/app/public/mail/inbox-logos/Bradford White.png:ro"
+      - ./overrides/public/mail/inbox-logos/Delta.png:/app/public/mail/inbox-logos/Delta.png:ro
+      - ./overrides/public/mail/inbox-logos/Essency.png:/app/public/mail/inbox-logos/Essency.png:ro
+      - "./overrides/public/mail/inbox-logos/General Electric.png:/app/public/mail/inbox-logos/General Electric.png:ro"
+      - ./overrides/public/mail/inbox-logos/Haier.png:/app/public/mail/inbox-logos/Haier.png:ro
+      - ./overrides/public/mail/inbox-logos/IKO.png:/app/public/mail/inbox-logos/IKO.png:ro
+      - ./overrides/public/mail/inbox-logos/Noritz.png:/app/public/mail/inbox-logos/Noritz.png:ro
+      - ./overrides/public/mail/inbox-logos/Website.png:/app/public/mail/inbox-logos/Website.png:ro
+      # custom email templates for email notifs
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/assigned_conversation_new_message.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/assigned_conversation_new_message.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_assignment.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_assignment.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_creation.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_creation.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_mention.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/conversation_mention.liquid:ro
+      - ./overrides/app/views/mailers/agent_notifications/conversation_notifications_mailer/participating_conversation_new_message.liquid:/app/app/views/mailers/agent_notifications/conversation_notifications_mailer/participating_conversation_new_message.liquid:ro
+      # custom override for chatwoot contact merging behavior
+      - ./overrides/app/actions/contact_identify_action.rb:/app/app/actions/contact_identify_action.rb:ro
+      - ./overrides/app/mailers/application_mailer.rb:/app/app/mailers/application_mailer.rb:ro
+      # hide webhook integration from being tunable by contractors
+      - ./overrides/config/integration/apps.yml:/app/config/integration/apps.yml:ro
+    environment:
+      - NODE_ENV=production
+      - RAILS_ENV=production
+      - INSTALLATION_ENV=docker 
+    command: ['bundle', 'exec', 'sidekiq', '-C', 'config/sidekiq.yml']
+    restart: always
+
+  postgres:
+    image: pgvector/pgvector:pg16
+    restart: always
+    ports:
+      - '127.0.0.1:5432:5432'
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    environment:
+      - POSTGRES_DB=chatwoot
+      - POSTGRES_USER=postgres
+      # Please provide your own password.
+      - POSTGRES_PASSWORD=strong-pg-pass
+
+  redis:
+    image: redis:alpine
+    restart: always
+    command: ["sh", "-c", "redis-server --requirepass \"$REDIS_PASSWORD\""]
+    env_file: .env
+    volumes:
+      - redis_data:/data
+    ports:
+      - '127.0.0.1:6379:6379'
+
+  ah-middleware:
+    image: ah-middleware:latest
+    environment:
+      AGENT_HUB_FRONTEND_URL: ${AGENT_HUB_FRONTEND_URL}
+      PLATFORM_API_KEY: ${AGENT_HUB_PLATFORM_API_KEY}
+      SUPER_ADMIN_API_KEY: ${AGENT_HUB_SUPER_ADMIN_API_KEY}
+      SUPER_ADMIN_USER_ID: ${AGENT_HUB_SUPER_ADMIN_USER_ID}
+      SW_CORE_WEBHOOK_URL: ${AGENT_HUB_SW_CORE_WEBHOOK_URL}
+    pull_policy: never
+    restart: unless-stopped
+    depends_on:
+      - postgres          # waits for DB container
+    # expose middleware on host port 8080
+    ports:
+      - "8080:8080"
+
+volumes:
+  storage_data:
+  postgres_data:
+  redis_data:

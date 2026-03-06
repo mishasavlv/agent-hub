@@ -1,0 +1,244 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ============================================================
+# AGENT_HUB_SHELL_SCRIPTS_INSTALL
+#
+# Usage:
+#   AGENT_HUB_SHELL_SCRIPTS_INSTALL staging https://your-frontend.example.com
+#   AGENT_HUB_SHELL_SCRIPTS_INSTALL prod    https://your-frontend.example.com
+#
+# What it does:
+#  - Validates env argument (prod|staging) + requires FRONTEND_URL argument
+#  - Pulls scripts from Bitbucket via git archive (FROM shell_scripts BRANCH)
+#  - Extracts scripts into /usr/local/bin
+#  - Makes every non-.md file executable
+#  - Persists AGENT_HUB_ENV + AGENT_HUB_FRONTEND_URL in ~/.bashrc (upsert)
+#  - Installs a cron job for POSTGRES_GIT_BACKUP
+# ============================================================
+
+# ===== CONFIG =====
+REMOTE_REPO="git@bitbucket.org:servicewhale-team/sw-livechat.git"
+REMOTE_REF="shell_scripts"   # ✅ branch to pull from (scripts live at the ROOT of this branch)
+
+INSTALL_DIR="/usr/local/bin"
+ARCHIVE_PATH="${INSTALL_DIR}/agenthub_shell_scripts.tar"
+
+CRON_LOG="/var/log/postgres_git_backup.log"
+CRON_LINE='10 3 * * * /usr/local/bin/POSTGRES_GIT_BACKUP >> /var/log/postgres_git_backup.log 2>&1'
+
+# Which bashrc to persist to.
+# If you always run this as root, this will be /root/.bashrc (because HOME=/root).
+BASHRC_FILE="${HOME}/.bashrc"
+
+# ===== FUNCTIONS =====
+die() {
+  echo "❌ $*" >&2
+  exit 1
+}
+
+require_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    die "This installer must be run as root (it writes to ${INSTALL_DIR} and root crontab)."
+  fi
+}
+
+validate_args() {
+  if [[ $# -ne 2 ]]; then
+    die "Missing arguments. Usage: $0 <prod|staging> <frontend_url>"
+  fi
+
+  local env="$1"
+  if [[ "$env" != "prod" && "$env" != "staging" ]]; then
+    die "Invalid target node argument: '$env'. Must be either 'prod' or 'staging'."
+  fi
+
+  local url="$2"
+  if [[ -z "$url" ]]; then
+    die "frontend_url cannot be empty. Usage: $0 <prod|staging> <frontend_url>"
+  fi
+}
+
+set_bashrc_export() {
+  # Usage: set_bashrc_export VAR_NAME VAR_VALUE [bashrc_path]
+  local var="$1"
+  local val="$2"
+  local bashrc="${3:-$BASHRC_FILE}"
+
+  # Ensure file exists
+  touch "$bashrc"
+  chmod 0644 "$bashrc" || true
+
+  # Escape for sed replacement
+  local esc_val
+  esc_val="$(printf '%s' "$val" | sed -e 's/[\/&]/\\&/g')"
+
+  # Match lines like:
+  # export VAR=...
+  # VAR=...
+  # optional leading spaces
+  local re="^[[:space:]]*(export[[:space:]]+)?${var}[[:space:]]*="
+
+  if grep -Eq "$re" "$bashrc"; then
+    # Replace any existing definition with a consistent export form
+    sed -i -E "s|$re.*|export ${var}=\"${esc_val}\"|g" "$bashrc"
+  else
+    # Append if not found
+    {
+      echo ""
+      echo "# Added by AGENT_HUB_SHELL_SCRIPTS_INSTALL"
+      echo "export ${var}=\"${val}\""
+    } >> "$bashrc"
+  fi
+}
+
+persist_agenthub_vars() {
+  local env="$1"
+  local frontend_url="$2"
+
+  set_bashrc_export "AGENT_HUB_ENV" "$env" "$BASHRC_FILE"
+  set_bashrc_export "AGENT_HUB_FRONTEND_URL" "$frontend_url" "$BASHRC_FILE"
+
+  # Also set for current process (useful for immediate downstream steps)
+  export AGENT_HUB_ENV="$env"
+  export AGENT_HUB_FRONTEND_URL="$frontend_url"
+
+  echo "✅ Persisted in ${BASHRC_FILE}:"
+  echo "   - AGENT_HUB_ENV=${env}"
+  echo "   - AGENT_HUB_FRONTEND_URL=${frontend_url}"
+}
+
+fetch_archive() {
+  echo "📦 Fetching shell scripts from Bitbucket branch '${REMOTE_REF}' via git archive..."
+  rm -f "$ARCHIVE_PATH"
+  mkdir -p "$INSTALL_DIR"
+
+  # IMPORTANT:
+  # Scripts live at the ROOT of the 'shell_scripts' branch, so archive the entire branch.
+  if ! git archive --remote="$REMOTE_REPO" "$REMOTE_REF" > "$ARCHIVE_PATH"; then
+    die "git archive failed. Make sure this server has a working SSH key for Bitbucket access to:
+  ${REMOTE_REPO}
+and that this branch exists:
+  branch: ${REMOTE_REF}"
+  fi
+
+  echo "✅ Created archive: $ARCHIVE_PATH"
+}
+
+extract_to_install_dir() {
+  echo "📂 Extracting scripts into ${INSTALL_DIR}..."
+
+  local tmpdir
+  tmpdir="$(mktemp -d)"
+  trap 'rm -rf "${tmpdir:-}" 2>/dev/null || true' RETURN
+
+  tar -xf "$ARCHIVE_PATH" -C "$tmpdir"
+
+  # If extracted into a single top-level directory, treat that as root
+  local extracted_root="$tmpdir"
+  shopt -s nullglob
+  local top_items=("$tmpdir"/*)
+  shopt -u nullglob
+
+  if [[ ${#top_items[@]} -eq 1 && -d "${top_items[0]}" ]]; then
+    extracted_root="${top_items[0]}"
+  fi
+
+  # Move only regular files into /usr/local/bin
+  shopt -s nullglob
+  local files=("$extracted_root"/*)
+  shopt -u nullglob
+
+  local moved=()
+  for f in "${files[@]}"; do
+    if [[ -f "$f" ]]; then
+      local base
+      base="$(basename "$f")"
+      mv -f "$f" "$INSTALL_DIR/$base"
+      moved+=("$INSTALL_DIR/$base")
+    fi
+  done
+
+  if [[ ${#moved[@]} -eq 0 ]]; then
+    die "No installable files found in the archive. Check branch '${REMOTE_REF}'."
+  fi
+
+  # Delete archive after install
+  rm -f "$ARCHIVE_PATH"
+
+  echo "✅ Installed files into ${INSTALL_DIR}:"
+  for m in "${moved[@]}"; do
+    echo "   - $(basename "$m")"
+  done
+
+  # Make every non-.md file executable
+  for m in "${moved[@]}"; do
+    if [[ "$m" == *.md ]]; then
+      chmod 0644 "$m" || true
+    else
+      chmod +x "$m" || true
+    fi
+  done
+
+  echo "✅ Made scripts executable (excluding .md files)"
+}
+
+install_cron_job() {
+  echo "⏱️  Installing cron task for POSTGRES_GIT_BACKUP..."
+
+  # Ensure log file exists
+  touch "$CRON_LOG"
+  chmod 0644 "$CRON_LOG"
+
+  local current
+  current="$(crontab -l 2>/dev/null || true)"
+
+  if echo "$current" | grep -Fq "$CRON_LINE"; then
+    echo "✅ Cron job already exists. No changes made."
+    return
+  fi
+
+  ( echo "$current" | sed '/^[[:space:]]*$/d'; echo "$CRON_LINE" ) | crontab -
+
+  echo "✅ Cron job installed:"
+  echo "   $CRON_LINE"
+}
+
+final_message() {
+  echo
+  echo "✅ Done."
+  echo "Placed Agent Hub related scripts in /usr/local/bin."
+  echo
+  echo "Scripts installed (expected):"
+  echo "  - DEV_TO_TARGET_CHATWOOT_INSTALL"
+  echo "  - DEV_TO_TARGET_CHATWOOT_UPDATE"
+  echo "  - PG_DUMP_CHATWOOT"
+  echo "  - POSTGRES_GIT_BACKUP"
+  echo
+  echo "Persisted vars in ${BASHRC_FILE}:"
+  echo "  - AGENT_HUB_ENV"
+  echo "  - AGENT_HUB_FRONTEND_URL"
+  echo
+  echo "IMPORTANT:"
+  echo "This server must have a working SSH key for Bitbucket access to:"
+  echo "  ${REMOTE_REPO}"
+  echo
+  echo "NOTE:"
+  echo "These vars will be available in new interactive bash shells."
+  echo "For cron/systemd, set env separately (cron doesn't automatically source ~/.bashrc)."
+  echo
+}
+
+# ===== MAIN =====
+require_root
+validate_args "$@"
+
+TARGET_ENV="$1"
+FRONTEND_URL="$2"
+
+persist_agenthub_vars "$TARGET_ENV" "$FRONTEND_URL"
+fetch_archive
+extract_to_install_dir
+install_cron_job
+final_message
+
